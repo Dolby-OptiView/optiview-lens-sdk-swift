@@ -1,4 +1,4 @@
-// swift-tools-version: 5.10
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -15,13 +15,13 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "LensSDK",
-            url: "https://github.com/Dolby-OptiView/optiview-lens-sdk-swift/releases/download/0.7.0/LensSDK.xcframework.zip",
-            checksum: "ce72db52e65c76804a6712a27d6c376af91203aac5f14319c22a5a0ff95c8cfb"
+            url: "https://github.com/Dolby-OptiView/optiview-lens-sdk-swift/releases/download/1.0.0/LensSDK.xcframework.zip",
+            checksum: "1910199ccff50b13f5b083a9ed904592d0b7821aee84ef18e4213013b0768baa"
         ),
         .binaryTarget(
             name: "LensSDKDev",
-            url: "https://github.com/Dolby-OptiView/optiview-lens-sdk-swift/releases/download/0.7.0/LensSDKDev.xcframework.zip",
-            checksum: "ba3b67f9c8033b470b885962c64e5af71de2f6901f623e223c641097fa87333a"
+            url: "https://github.com/Dolby-OptiView/optiview-lens-sdk-swift/releases/download/1.0.0/LensSDKDev.xcframework.zip",
+            checksum: "6c5973cc7abee57c15a0a9a4fc57fa5a8bc616480ac2a809b85e484fc4e4e312"
         ),
     ]
 )

@@ -379,6 +379,18 @@ internal final class Playback {
 
     // MARK: What the session reads
 
+    /// `bg` now: whether the user cannot see the playback; nil when neither the app nor the view says.
+    func isHidden() -> Bool? {
+        hidden(properties, appHidden)
+    }
+
+    /// Whether the session's heartbeats keep going while the app is hidden
+    /// (data spec §5): the player still plays, or shows in picture-in-picture,
+    /// which the user can see.
+    func keepsBeating() -> Bool {
+        state == .playing || properties.presentationMode == .pictureInPicture
+    }
+
     /// `st` as the player currently knows it.
     func streamType() -> StreamType? {
         if properties.live == true {
@@ -593,6 +605,8 @@ internal final class Playback {
             rebufferFrom = now
         }
         if next == .starting { startupFrom = now }
+        // A pause between the play request and the first frame leaves no fair startup time, so no `msd`.
+        if next == .paused && startupFrom != nil { startupReported = true }
         if opensUrgency(next) {
             urgent = bufferIsStable() != true
             urgentSpent = false

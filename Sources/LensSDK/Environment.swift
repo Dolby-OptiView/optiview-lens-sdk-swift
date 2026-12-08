@@ -32,7 +32,7 @@ internal enum EnvironmentRuntime {
 
     static func current() -> LensEnvironment { override ?? detected }
 
-    private static func detect() -> LensEnvironment {
+    static func detect() -> LensEnvironment {
         // Lens ships for iOS and tvOS only; a Mac Catalyst build is os(iOS) and
         // lands on 'ios', as it should. The Mac only runs tests and the
         // scenario app, of this repo and of SDKs that use Lens; it reports
@@ -46,15 +46,18 @@ internal enum EnvironmentRuntime {
             #error("The Lens SDK supports iOS and tvOS only.")
         #endif
         #if canImport(UIKit)
-            let device = UIDevice.current
-            environment.os = device.systemName
-            environment.osv = device.systemVersion
-            switch device.userInterfaceIdiom {
+            let (systemName, systemVersion, idiom) = readFixedDeviceValues {
+                let device = UIDevice.current
+                return (device.systemName, device.systemVersion, device.userInterfaceIdiom)
+            }
+            environment.os = systemName
+            environment.osv = systemVersion
+            switch idiom {
             case .phone: environment.dc = deviceClasses.mobile
             case .pad: environment.dc = deviceClasses.tablet
             case .tv: environment.dc = deviceClasses.tv
             default:
-                if #available(iOS 14.0, tvOS 14.0, *), device.userInterfaceIdiom == .mac {
+                if #available(iOS 14.0, tvOS 14.0, *), idiom == .mac {
                     environment.dc = deviceClasses.desktop
                 }
             }
@@ -62,7 +65,17 @@ internal enum EnvironmentRuntime {
         return environment
     }
 
+    #if canImport(UIKit)
+        /// UIKit makes all of `UIDevice` main-actor, but these values are fixed for
+        /// the life of the process. They are read on the thread of the first
+        /// report, which may hold Lens's locks: waiting there for the main queue
+        /// could deadlock.
+        private static func readFixedDeviceValues<T>(_ read: @MainActor () -> T) -> T {
+            withoutActuallyEscaping(read) { read in unsafeBitCast(read, to: (() -> T).self)() }
+        }
+    #endif
+
     // --- Test seams — not part of the production path ---
 
-    static var override: LensEnvironment?
+    nonisolated(unsafe) static var override: LensEnvironment?
 }

@@ -11,12 +11,13 @@ import Foundation
 /// transition is missed or seen late. Values Lens only samples into a report
 /// are read through `snapshot()` when it reports.
 ///
-/// Threading: Lens calls the adapter on the main queue only, and facts must
-/// be delivered there, in the order they happened, so Lens reads a fact's
-/// snapshot where it receives the fact. Lens moves its own reads (heartbeats,
-/// integrator events) to the main queue. A fact fired from inside
-/// `snapshot()` is handled after the work in progress, not in the middle of
-/// it.
+/// Threading: Lens subscribes and reads the adapter on the main actor only,
+/// and facts must be delivered there, in the order they happened, so Lens
+/// reads a fact's snapshot where it receives the fact. Lens moves its own
+/// reads (heartbeats, integrator events) to the main queue. A fact fired from
+/// inside `snapshot()` is handled after the work in progress, not in the
+/// middle of it. `target`, `playerName` and `playerVersion` are read when a
+/// handle joins, on the thread that joins, so they are not main-actor.
 ///
 /// A class, because Lens tells players apart by identity: wrap a player once
 /// and hand the same adapter to every SDK.
@@ -29,13 +30,17 @@ public protocol LensPlayerAdapter: AnyObject {
     /// itself. Read once, when the handle joins.
     var target: AnyObject { get }
     /// The player product, e.g. `AVPlayer` or `THEOplayer`, as its maker names it.
+    /// Read once, when the handle joins.
     var playerName: String { get }
-    /// The player's version as it reports it, build suffixes included.
+    /// The player's version as it reports it, build suffixes included. Read
+    /// once, when the handle joins.
     var playerVersion: String? { get }
     /// Lens's one subscription, until the returned closure is called. The
     /// first fact delivered must be `initial`, with the player's current state.
+    @preconcurrency @MainActor
     func subscribe(_ listener: @escaping (LensPlayerFact) -> Void) -> () -> Void
     /// The sampled values as they are now; cheap.
+    @preconcurrency @MainActor
     func snapshot() -> LensPlayerSnapshot
 }
 

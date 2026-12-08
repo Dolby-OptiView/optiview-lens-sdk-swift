@@ -1,11 +1,11 @@
 import Foundation
 
 /// Removes a session delegate registration. Dropping this value leaves it registered.
-public final class LensSessionRemover {
+public final class LensSessionRemover: @unchecked Sendable {
     private let lock = NSLock()
-    private var remove: (() -> Void)?
+    private var remove: (@Sendable () -> Void)?
 
-    internal init(_ remove: @escaping () -> Void) {
+    internal init(_ remove: @escaping @Sendable () -> Void) {
         self.remove = remove
     }
 

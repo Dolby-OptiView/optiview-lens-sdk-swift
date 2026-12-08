@@ -31,7 +31,9 @@ internal enum Encoding {
     /// expands back to the full value (spec §2, §4.2). Mirrors `values` in
     /// `registry/keys/lens.json`, inverted; the vocabulary suite pins it there.
     static let tokenAbbreviations: [String: [String: String]] = [
-        "p": ["web": "w", "android": "a", "ios": "i", "tvos": "tv", "roku": "r"],
+        "p": [
+            "web": "w", "android": "a", "ios": "i", "tvos": "tv", "roku": "r", "chromecast": "cc",
+        ],
         "dc": ["desktop": "d", "mobile": "m", "tablet": "t", "tv": "tv"],
     ]
 
@@ -76,9 +78,9 @@ internal enum Encoding {
         return "\(value)"
     }
 
-    /// The flat report: spec keys, the environment stamp, the user ID, then
-    /// short custom names, sorted — the fixed golden order. The environment
-    /// and user ID arrive as arguments so a fixture can supply them and the
+    /// The flat report: spec keys, the environment stamp, the player's name
+    /// and version, the user ID, then short custom names, sorted — the fixed
+    /// golden order. The environment and user ID arrive as arguments so a fixture can supply them and the
     /// host never leaks into a golden.
     static func toReport(
         _ event: LensEvent, _ sn: Int, _ environment: LensEnvironment, _ userId: String
@@ -113,6 +115,8 @@ internal enum Encoding {
         if let os = environment.os { report.append(("os", os)) }
         if let osv = environment.osv { report.append(("osv", osv)) }
         report.append(("p", abbreviate("p", environment.p)))
+        if let pn = event.playerName { report.append(("pn", pn)) }
+        if let pv = event.playerVersion { report.append(("pv", pv)) }
         report.append(("u", userId))
         if let keys = event.keys {
             for key in keys.keys.sorted() { report.append((key, keys[key]!)) }

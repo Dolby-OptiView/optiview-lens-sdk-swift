@@ -91,7 +91,7 @@ public enum Lens {
     /// Starts a repeating tick; the returned closure stops it. A dispatch timer
     /// coalesces periods missed while the app was suspended instead of firing a
     /// catch-up burst. Swappable so tests drive the cadence by hand.
-    nonisolated(unsafe) internal static var ticker: (Int64, @escaping () -> Void) -> () -> Void = {
+    nonisolated(unsafe) static var ticker: (Int64, @escaping @Sendable () -> Void) -> () -> Void = {
         intervalMs, tick in
         let queue = DispatchQueue(label: "com.dolby.optiview.lens.heartbeat")
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -129,6 +129,13 @@ public enum Lens {
                 "Lens: heartbeatMs must be 0 (off) or at least \(Validation.minHeartbeatMs) milliseconds"
             )
         }
+        // Heartbeats stay on while Lens watches a player (data spec §5): the
+        // backend reads their silence as the player gone. A handle that brings
+        // an adapter may be the one watched, now or when another adapter's
+        // handle leaves.
+        guard options.heartbeatMs != 0 || !(options.player is any LensPlayerAdapter) else {
+            throw LensError.invalidOptions(Validation.adapterHeartbeatOff)
+        }
         if let batch = options.batch {
             if let maxEvents = batch.maxEvents {
                 guard maxEvents >= 1 else {
@@ -153,18 +160,19 @@ public enum Lens {
         nowForTesting?() ?? Int64(Date().timeIntervalSince1970 * 1000)
     }
 
-    /// Whether the app is in the background, read when a player attaches:
-    /// UIKit's application state, nil without one — then only the adapter's
-    /// view counts. Swappable so tests can stand in for the app.
+    /// Whether the app is in the background, read when Lens starts listening
+    /// to the app and when a player attaches: UIKit's application state, nil
+    /// without one — then only the adapter's view counts. Swappable so tests
+    /// can stand in for the app.
     nonisolated(unsafe) internal static var appHidden: () -> Bool? = {
-        TransportRuntime.applicationInBackground
+        MainActor.assumeIsolated { TransportRuntime.applicationInBackground }
     }
 
     /// Runs `work` on the main queue — the only queue Lens calls an adapter
     /// on: right away when already there, else as soon as it is free.
-    internal static func onMain(_ work: @escaping () -> Void) {
+    internal static func onMain(_ work: @escaping @MainActor @Sendable () -> Void) {
         if Thread.isMainThread {
-            work()
+            MainActor.assumeIsolated(work)
         } else {
             DispatchQueue.main.async(execute: work)
         }
@@ -175,7 +183,7 @@ public enum Lens {
     /// One integrator's side of a session: the API, its own reports (events and
     /// heartbeats, in its namespace) and its delivery. Sessions themselves live
     /// on the binding (Session.swift).
-    private final class Handle: LensHandle, SessionMember {
+    private final class Handle: LensHandle, SessionMember, @unchecked Sendable {
         private let binding: Binding
         /// The binding's lock — handles on a player share it with the session.
         private let lock: NSRecursiveLock
@@ -187,7 +195,7 @@ public enum Lens {
         private var heartbeatMs: Int64
         private var consent: LensConsent
         private var disposed = false
-        private final class SessionDelegateRegistration {
+        private final class SessionDelegateRegistration: @unchecked Sendable {
             weak var delegate: LensSessionDelegate?
 
             init(_ delegate: LensSessionDelegate) {
@@ -222,9 +230,10 @@ public enum Lens {
                 ingestBatch: options.batch
             )
             self.consent = options.consent
-            // The adapter's target is read here, before any lock: it is a call into the adapter.
+            // The adapter is read here, before any lock: these are calls into it.
             let adapter = options.player as? any LensPlayerAdapter
             let key: AnyObject? = adapter.map { $0.target } ?? options.player
+            let product = adapter.map(PlayerProduct.init)
             self.joinedWithAdapter = adapter != nil
             let binding = Binding.lockedBinding(for: key)
             self.binding = binding
@@ -233,7 +242,8 @@ public enum Lens {
             teardown.add(transport.dispose)
             let observer: PlayerObserver?
             do {
-                observer = try binding.bind(self, adapter: adapter, strict: strict)
+                observer = try binding.bind(
+                    self, adapter: adapter, product: product, strict: strict)
             } catch {
                 lock.unlock()
                 teardown.release()
@@ -426,6 +436,10 @@ public enum Lens {
             notifySessionDelegates { $0.lensHandle(self, didStartSession: session) }
         }
 
+        func sessionWillEnd(_ session: LensSession) {
+            notifySessionDelegates { $0.lensHandle(self, willEndSession: session) }
+        }
+
         func emit<P: LensEventPayload>(_ type: LensEventType<P>, payload: P?) {
             dispatch(type: type.wireCode, customName: nil, payload: payload)
         }
@@ -452,6 +466,10 @@ public enum Lens {
                 Lens.usageViolation(
                     "Lens: heartbeatMs must be 0 (off) or at least \(Validation.minHeartbeatMs) milliseconds"
                 )
+                return
+            }
+            guard ms != 0 || !joinedWithAdapter else {
+                Lens.usageViolation(Validation.adapterHeartbeatOff)
                 return
             }
             lock.lock()
@@ -505,15 +523,18 @@ public enum Lens {
                 lock.unlock()
                 return
             }
-            // The last bound handle leaving is a session end — the quit report
-            // goes out through this handle before its transport is released.
-            if binding.session != nil && binding.handles.count == 1 { binding.end() }
-            binding.dropHeld(self)
-            let release = binding.unbind(self)
-            disposed = true
-            sessionDelegates.removeAll()
-            adContentId = nil
-            stopHeartbeat = nil
+            let release = binding.teardownInTurn {
+                // The last bound handle leaving is a session end — the quit report
+                // goes out through this handle before its transport is released.
+                if binding.session != nil && binding.handles.count == 1 { binding.end() }
+                binding.dropHeld(self)
+                let release = binding.unbind(self)
+                disposed = true
+                sessionDelegates.removeAll()
+                adContentId = nil
+                stopHeartbeat = nil
+                return release
+            }
             lock.unlock()
             teardown.release()
             if let release { Lens.onMain(release) }
@@ -532,6 +553,15 @@ public enum Lens {
             adContentId = nil
             cancelHeartbeat()
             transport.flush()
+        }
+
+        /// A paused cadence stops; one that may run again resumes, opening with a report.
+        func heartbeatPauseChanged() {
+            if binding.heartbeatsPaused() {
+                cancelHeartbeat()
+            } else if stopHeartbeat == nil, restartCadence() {
+                emitHeartbeat()
+            }
         }
 
         func flushTransport() {
@@ -589,6 +619,14 @@ public enum Lens {
                 return
             }
             let contentId = effectiveContentId(type: type, adCid: adCid)
+            // The main queue may not run again before this session ends.
+            if let current = binding.current, binding.markSessionEndReporter(self) {
+                let build = buildEvent(
+                    type: type, keys: keys, customName: customName, contentId: contentId)
+                deliver(build(current), heartbeat: false)
+                lock.unlock()
+                return
+            }
             lock.unlock()
             binding.inTurn { [self] in
                 guard !disposed, consent == .granted else { return }
@@ -641,7 +679,9 @@ public enum Lens {
         /// the integrator's state. Reaches only destinations that take
         /// heartbeats. Callers hold `lock`.
         private func emitHeartbeat() {
-            guard let current = binding.current, !disposed, consent == .granted else { return }
+            guard let current = binding.current, !disposed, consent == .granted,
+                !binding.heartbeatsPaused()
+            else { return }
             // Always the session's cid — §8.2.8 shifts only the ad events, and a
             // liveness stream that flips identity mid-break is worse to consume.
             deliver(
@@ -673,21 +713,25 @@ public enum Lens {
                     streamType: current.streamType,
                     hostname: binding.hostname(current),
                     playbackState: moment.playbackState,
+                    playerName: binding.player?.playerName,
+                    playerVersion: binding.player?.playerVersion,
                     status: moment.status
                 )
             }
         }
 
-        /// One timer at a time, and only while a consenting session is live. A
-        /// cadence opens with a report, the way CTA-5004-B §8.2.2's interval
-        /// stream starts at the session's first moment: a receiver hears the
-        /// session immediately, and a cadence change never leaves a gap longer
-        /// than the interval it replaced. Returns whether the cadence opened,
-        /// owing that report — sent by the caller once the player is read.
-        /// Callers hold `lock`.
+        /// One timer at a time, and only while a consenting session is live and
+        /// its heartbeats are not paused. A cadence opens with a report, the way
+        /// CTA-5004-B §8.2.2's interval stream starts at the session's first
+        /// moment: a receiver hears the session immediately, and a cadence
+        /// change never leaves a gap longer than the interval it replaced.
+        /// Returns whether the cadence opened, owing that report — sent by the
+        /// caller once the player is read. Callers hold `lock`.
         private func restartCadence() -> Bool {
             cancelHeartbeat()
-            guard !disposed, binding.current != nil, consent == .granted, heartbeatMs != 0 else {
+            guard !disposed, binding.current != nil, consent == .granted, heartbeatMs != 0,
+                !binding.heartbeatsPaused()
+            else {
                 return false
             }
             let cadence = self.cadence

@@ -1,6 +1,6 @@
 import Foundation
 
-public enum LensBackend: Equatable {
+public enum LensBackend: Sendable, Equatable {
     case production
     case disabled
 }
@@ -12,7 +12,7 @@ internal enum EffectiveBackend: Equatable {
     case disabled
 }
 
-public struct LensConfigureOptions {
+public struct LensConfigureOptions: Sendable {
     public var backend: LensBackend
     /// Automatic flushing when the app leaves the foreground, on by default.
     /// Turn off only when the host flushes from its own lifecycle via
@@ -45,7 +45,9 @@ public struct LensJoinOptions {
     public var strict: Bool
     /// Cadence of the session's liveness report (CMCD `e=t`), which Lens sends
     /// on its own — integrators never report it. Spec default 30000 ms; 0 turns
-    /// it off; otherwise at least 1000 ms.
+    /// it off, except with a player adapter: heartbeats stay on while Lens
+    /// watches a player; otherwise at least 1000 ms. Heartbeats pause while the
+    /// app is in the background, unless the watched player still plays.
     public var heartbeatMs: Int64
     /// Delivery hints for this handle's built-in OptiView ingest queue,
     /// including heartbeats. Use `destinations[].batch` for extra destinations.
@@ -86,7 +88,7 @@ public struct LensJoinOptions {
     }
 }
 
-public struct LensSourceChange {
+public struct LensSourceChange: Sendable {
     /// Whether the change starts a new viewing session (fresh sid) or
     /// continues the current one (same sid and sequence, `c`/`h` change events).
     public var newSession: Bool
@@ -113,15 +115,18 @@ public struct LensSourceChange {
 public protocol LensSessionDelegate: AnyObject {
     func lensHandle(_ handle: LensHandle, didChangeSession session: LensSession?)
     func lensHandle(_ handle: LensHandle, didStartSession session: LensSession)
+    /// Runs before the reporting session ends; final events can still be emitted on it.
+    func lensHandle(_ handle: LensHandle, willEndSession session: LensSession)
 }
 
 extension LensSessionDelegate {
     public func lensHandle(_ handle: LensHandle, didChangeSession session: LensSession?) {}
     public func lensHandle(_ handle: LensHandle, didStartSession session: LensSession) {}
+    public func lensHandle(_ handle: LensHandle, willEndSession session: LensSession) {}
 }
 
-public protocol LensHandle: AnyObject {
-    /// Temporary session-control door for handles without an observed player
+public protocol LensHandle: AnyObject, Sendable {
+    /// Session-control door for handles without an observed player
     /// adapter: the integrator tells Lens when a viewing session starts.
     /// Starting while one is active rolls it (new sid). With an adapter on the
     /// player, Lens owns playback: this decides a sid if needed and returns it,
@@ -135,8 +140,8 @@ public protocol LensHandle: AnyObject {
     /// The decided session, including before playback starts, or nil when none is decided.
     var session: LensSession? { get }
 
-    /// Follows session decisions and reporting starts synchronously under the binding's lock,
-    /// before reports go out. Keep callbacks short. Holds the delegate weakly; dropping the remover does nothing.
+    /// Follows session decisions, starts and ends synchronously under the binding's lock.
+    /// Keep callbacks short. Holds the delegate weakly; dropping the remover does nothing.
     @discardableResult
     func addSessionDelegate(_ delegate: LensSessionDelegate) -> LensSessionRemover
     func removeSessionDelegate(_ delegate: LensSessionDelegate)
@@ -172,7 +177,8 @@ public protocol LensHandle: AnyObject {
     func setHeartbeatPayload(_ payload: LensPayload?)
     /// Change the liveness cadence on a live handle — faster during an ad
     /// break, slower in the background. Same rule as `heartbeatMs` at join:
-    /// `0` is off, anything else is at least 1000 milliseconds. A new cadence
+    /// `0` is off, but not on a handle that joined with a player adapter, and
+    /// anything else is at least 1000 milliseconds. A new cadence
     /// opens with a report and runs from there, the way a session's does; `0`
     /// stops without one, and re-setting the interval already in force does
     /// nothing.
@@ -208,7 +214,7 @@ extension LensHandle {
 /// The payload contract: custom keys always live under `custom`, so a future
 /// spec revision adding typed fields to any event is additive — never a
 /// call-site break. Typed events conform with their spec fields alongside.
-public protocol LensEventPayload {
+public protocol LensEventPayload: Sendable {
     var custom: LensEventKeys? { get }
 }
 
@@ -244,7 +250,7 @@ public struct LensAdPayload: LensEventPayload {
 /// the ad set (`LensPayload`, with `LensAdPayload` on the ad-identity
 /// events); anything not listed here goes
 /// through `emitCustom`. Wire codes are the spec values.
-public struct LensEventType<Payload: LensEventPayload> {
+public struct LensEventType<Payload: LensEventPayload>: Sendable {
     public let wireCode: String
 
     internal init(_ wireCode: String) {
@@ -283,7 +289,7 @@ internal enum LensEventVocabulary {
 
 /// Marks a custom value that must be emitted as an unquoted structured-field
 /// token. The marker avoids inferring token-ness from ordinary enum strings.
-public struct LensToken {
+public struct LensToken: Sendable {
     public let value: String
 
     public init(value: String) {
@@ -296,9 +302,9 @@ public struct LensToken {
 /// CMCD wire hop alone qualifies them with the reverse-DNS prefix (a transport
 /// artifact, stripped again on ingest). Registered CMCD key names fail at
 /// emit; invalid token values are dropped.
-public typealias LensEventKeys = [String: Any]
+public typealias LensEventKeys = [String: any Sendable]
 
-public struct LensStartSessionOptions {
+public struct LensStartSessionOptions: Sendable {
     /// Externally steered session id (e.g. injected by discovery); Lens generates a UUID when absent.
     public var sessionId: String?
     /// The main content's ID (1-128 printable ASCII), stamped as `cid` on every report of the session.
@@ -323,7 +329,7 @@ public struct LensStartSessionOptions {
 
 /// Where events get delivered. In CMCD v2 terms, a `.cmcd`-format destination
 /// is an "event target"; `.json` destinations are a Lens extension beyond the spec.
-public struct LensDestination {
+public struct LensDestination: Sendable {
     public var url: String
     public var filter: LensDestinationFilter?
     /// Wire format for this destination: `.cmcd` (default) — CMCD key
@@ -355,7 +361,7 @@ public struct LensDestination {
     }
 }
 
-public struct LensDestinationFilter {
+public struct LensDestinationFilter: Sendable {
     public var namespaces: [String]?
     /// Matches the event's wire type — or the custom name for custom events.
     public var events: [String]?
@@ -367,7 +373,7 @@ public struct LensDestinationFilter {
 }
 
 /// Delivery hints, consumed by the transport: flush at maxEvents pending, or when the oldest event has waited maxDelayMs (0 = per event).
-public struct LensBatch {
+public struct LensBatch: Sendable {
     public var maxEvents: Int?
     public var maxDelayMs: Int64?
 
@@ -377,17 +383,17 @@ public struct LensBatch {
     }
 }
 
-public enum LensFormat {
+public enum LensFormat: Sendable {
     case cmcd
     case json
 }
 
-public enum LensConsent {
+public enum LensConsent: Sendable {
     case granted
     case denied
 }
 
-public struct LensSession {
+public struct LensSession: Sendable {
     public let sessionId: String
 
     internal init(sessionId: String) {
@@ -396,7 +402,7 @@ public struct LensSession {
 }
 
 /// Wire-side only — what destinations receive. Integrators never construct it.
-public struct LensEvent {
+public struct LensEvent: Sendable {
     /// The spec wire code ("abs", "as", …) — or "ce" for custom events.
     public let type: String
     /// The custom event name (spec "cen"); present only when `type` is "ce".
@@ -416,6 +422,10 @@ public struct LensEvent {
     public let hostname: String?
     /// Playback state (spec `sta`); Lens-owned — the quit report and the reports of a player session carry it.
     public let playbackState: String?
+    /// The observed player's name (`pn`), on every report of a player session.
+    public let playerName: String?
+    /// The observed player's version (`pv`), when the player states one.
+    public let playerVersion: String?
     /// The other CMCD keys Lens reads from the player adapter or derives from its facts.
     internal let status: StatusKeys?
 
@@ -423,7 +433,8 @@ public struct LensEvent {
         type: String, customName: String?, namespace: String, keys: LensEventKeys?,
         timestamp: Int64, session: LensSession,
         contentId: String? = nil, streamingFormat: String? = nil, streamType: String? = nil,
-        hostname: String? = nil, playbackState: String? = nil, status: StatusKeys? = nil
+        hostname: String? = nil, playbackState: String? = nil,
+        playerName: String? = nil, playerVersion: String? = nil, status: StatusKeys? = nil
     ) {
         self.type = type
         self.customName = customName
@@ -436,6 +447,8 @@ public struct LensEvent {
         self.streamType = streamType
         self.hostname = hostname
         self.playbackState = playbackState
+        self.playerName = playerName
+        self.playerVersion = playerVersion
         self.status = status
     }
 }

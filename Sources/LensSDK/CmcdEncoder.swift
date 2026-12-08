@@ -7,7 +7,7 @@ internal struct CmcdEncoder: ReportEncoder {
     private static let maxTrackedSids = 64
     private static let warningState = WarningState()
 
-    private final class WarningState {
+    private final class WarningState: @unchecked Sendable {
         private let lock = NSLock()
         private var warnedStringKeysBySession: [(sid: String, keys: Set<String>)] = []
 

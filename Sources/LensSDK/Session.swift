@@ -11,10 +11,13 @@ internal protocol SessionMember: AnyObject {
     func sessionChanged(_ session: LensSession?)
     /// Reporting begins on this session, before held reports or heartbeats.
     func sessionReportingStarted(_ session: LensSession)
+    func sessionWillEnd(_ session: LensSession)
     /// A session started or rolled: restart the heartbeat.
     func sessionStarted()
     /// The session ended: stop the heartbeat, let pending posts go.
     func sessionEnded()
+    /// The app, or the player while it is hidden, changed whether heartbeats pause; the player was just read.
+    func heartbeatPauseChanged()
     func flushTransport()
     func hasConsent() -> Bool
     /// Adds this handle's latest heartbeat payload to a session-ending report's keys.
@@ -33,6 +36,9 @@ internal final class SessionState {
     var streamType: String?
     var hostname: String?
     var quitSent = false
+    var endingNotified = false
+    /// Whether the session's last `b` carried `bg`: backgrounded until its next `b` (data spec §5).
+    var backgrounded = false
 
     init(context: SessionContext) {
         self.session = LensSession(sessionId: context.sessionId ?? Lens.sessionIdFactory())
@@ -87,7 +93,7 @@ private let maxHeld = 100
 /// otherwise. Handles on a player are retained: `dispose()` unbinds them,
 /// never the collector. A handle without a player is held weakly, so dropping
 /// it still deallocates it, live session or not.
-internal final class Binding {
+internal final class Binding: @unchecked Sendable {
     /// Recursive: Lens's reports go out while it is held.
     let lock = NSRecursiveLock()
     /// The player this binding is for — the object itself or an adapter's
@@ -99,7 +105,8 @@ internal final class Binding {
     private var members: [WeakMember] = []
     private var retained: [SessionMember] = []
     /// What each handle joined with, in join order; only handles with an adapter.
-    private var joined: [(member: WeakMember, adapter: any LensPlayerAdapter)] = []
+    private var joined:
+        [(member: WeakMember, adapter: any LensPlayerAdapter, product: PlayerProduct)] = []
     private var secondAdapterWarned = false
     var current: SessionState?
     /// A player's source that has not been played yet: its session starts at the first play request.
@@ -107,6 +114,7 @@ internal final class Binding {
     private var held: [Held] = []
     private var heldOverflowWarned = false
     private var inSessionListener = false
+    private var endReporters: [SessionMember]?
     private var startedSessionId: String?
     private(set) var session: LensSession?
 
@@ -120,6 +128,31 @@ internal final class Binding {
         inSessionListener = true
         defer { inSessionListener = false }
         for handle in handles { handle.sessionChanged(session) }
+    }
+
+    private func notifySessionWillEnd(_ current: SessionState) {
+        guard !current.endingNotified else { return }
+        current.endingNotified = true
+        inSessionListener = true
+        endReporters = []
+        defer {
+            endReporters = nil
+            inSessionListener = false
+        }
+        for handle in handles { handle.sessionWillEnd(current.session) }
+        // Sequence numbers are assigned on flush; quit may use another handle's queue.
+        for handle in endReporters ?? [] { handle.flushTransport() }
+    }
+
+    func teardownInTurn<T>(_ work: () -> T) -> T {
+        guard let player else { return work() }
+        return player.teardownInTurn(work)
+    }
+
+    func markSessionEndReporter(_ member: SessionMember) -> Bool {
+        guard let reporters = endReporters else { return false }
+        if !reporters.contains(where: { $0 === member }) { endReporters?.append(member) }
+        return true
     }
     /// Set when the last handle leaves; nothing more happens on this binding.
     private(set) var released = false
@@ -143,9 +176,10 @@ internal final class Binding {
     /// warning per binding, or none under `strict`, which throws before the
     /// handle is bound. Returns the observer to attach, outside the lock, when
     /// this adapter is the one observed.
-    func bind(_ handle: SessionMember, adapter: (any LensPlayerAdapter)?, strict: Bool) throws
-        -> PlayerObserver?
-    {
+    func bind(
+        _ handle: SessionMember, adapter: (any LensPlayerAdapter)?, product: PlayerProduct?,
+        strict: Bool
+    ) throws -> PlayerObserver? {
         let observed = player
         if let adapter, let observed, adapter !== observed.adapter {
             if strict {
@@ -159,10 +193,10 @@ internal final class Binding {
         }
         members.append(WeakMember(handle))
         if key != nil { retained.append(handle) }
-        guard let adapter else { return nil }
-        joined.append((WeakMember(handle), adapter))
+        guard let adapter, let product else { return nil }
+        joined.append((WeakMember(handle), adapter, product))
         guard observed == nil else { return nil }
-        let observer = PlayerObserver(binding: self, adapter: adapter)
+        let observer = PlayerObserver(binding: self, adapter: adapter, product: product)
         player = observer
         return observer
     }
@@ -171,7 +205,7 @@ internal final class Binding {
     /// releases the binding. When the observed adapter has no handle left, the
     /// next adapter in join order takes over the player's playback state; with
     /// none, the session goes on driven by the handles, without player keys.
-    func unbind(_ handle: SessionMember) -> (() -> Void)? {
+    func unbind(_ handle: SessionMember) -> (@Sendable () -> Void)? {
         members.removeAll { $0.value == nil || $0.value === handle }
         retained.removeAll { $0 === handle }
         joined.removeAll { $0.member.value == nil || $0.member.value === handle }
@@ -179,14 +213,21 @@ internal final class Binding {
         guard let observed = player else { return nil }
         if joined.contains(where: { $0.adapter === observed.adapter }) { return nil }
         let unsubscribe = observed.detach()
-        guard let next = joined.first?.adapter else {
+        guard let next = joined.first else {
             player = nil
             waiting = nil
             held.removeAll()
+            // From here only the app says whether the session is out of sight: a `b`
+            // when that differs from its last one, then the heartbeats follow (data spec §5).
+            if let current, current.backgrounded != (Binding.appHidden == true) {
+                report(.backgroundChange, nil, nil, at: Lens.now())
+            }
+            heartbeatPauseChanged()
             return unsubscribe
         }
         let replacement = PlayerObserver(
-            binding: self, adapter: next, handover: observed.handover())
+            binding: self, adapter: next.adapter, product: next.product,
+            handover: observed.handover())
         player = replacement
         return {
             unsubscribe?()
@@ -206,6 +247,7 @@ internal final class Binding {
         }
         decide(context, replace: true)
         mint(context)
+        reportHiddenStart()
         for handle in handles { handle.sessionStarted() }
     }
 
@@ -327,6 +369,7 @@ internal final class Binding {
     }
 
     func end(replacing: Bool = false) {
+        guard endReporters == nil else { return }
         // A source that goes before it was played takes what was held under it.
         waiting = nil
         held.removeAll { $0.underSource }
@@ -343,7 +386,7 @@ internal final class Binding {
 
     /// The last handle left: stop watching the player and forget this binding.
     /// Returns the adapter's release, for the main queue.
-    func release() -> (() -> Void)? {
+    func release() -> (@Sendable () -> Void)? {
         released = true
         guard let key else { return nil }
         Binding.registryLock.lock()
@@ -359,7 +402,7 @@ internal final class Binding {
     /// Runs `task` under the lock — on a player binding in turn with the
     /// player's facts, right after reading it (`PlayerObserver.inTurn`).
     /// Callers do not hold the lock.
-    func inTurn(_ task: @escaping () -> Void) {
+    func inTurn(_ task: @escaping @Sendable () -> Void) {
         if let player {
             player.inTurn(task)
         } else {
@@ -378,6 +421,52 @@ internal final class Binding {
     func reportAll(_ reports: [PlaybackReport]) {
         let at = Lens.now()
         for report in reports { self.report(report.event, report.state, report.keys, at: at) }
+        // While hidden, the player playing or not decides whether heartbeats
+        // pause; after `sta=f` nothing follows, the session is ending.
+        if Binding.appHidden == true, state() != .fatal { heartbeatPauseChanged() }
+    }
+
+    /// The app went to the background or came back: the session reports `b`
+    /// when that changes what the user can see, then its heartbeats pause or
+    /// resume — the `b` goes first (data spec §5). Callers do not hold the lock.
+    func appChanged(hidden: Bool) {
+        if let player { return player.appChanged(hidden: hidden) }
+        lock.lock()
+        defer { lock.unlock() }
+        if let current, current.backgrounded != hidden {
+            report(.backgroundChange, nil, nil, at: Lens.now())
+        }
+        heartbeatPauseChanged()
+    }
+
+    /// The app's visibility as the player's reports took it in; the player was just read. Under the lock.
+    func appReported(_ reports: [PlaybackReport]) {
+        reportAll(reports)
+        heartbeatPauseChanged()
+    }
+
+    /// Heartbeats pause while the app is hidden, unless the player Lens
+    /// watches keeps them going (data spec §5): a hidden app is frozen and
+    /// woken at the system's discretion, so a heartbeat made there is sent
+    /// late or never. Under the lock.
+    func heartbeatsPaused() -> Bool {
+        Binding.appHidden == true && player?.playback.keepsBeating() != true
+    }
+
+    private func heartbeatPauseChanged() {
+        for handle in handles { handle.heartbeatPauseChanged() }
+    }
+
+    /// `bg` now: the player's view and the app with a watched player, the app alone without.
+    private func hidden() -> Bool? {
+        guard let player else { return Binding.appHidden }
+        return player.playback.isHidden()
+    }
+
+    /// A session that starts out of the user's sight says so at its start (data spec §5).
+    private func reportHiddenStart() {
+        guard let current, !current.backgrounded, hidden() == true else { return }
+        report(.backgroundChange, state(), nil, at: Lens.now())
     }
 
     /// One of Lens's own reports: a state change, a player event, `c`/`h`, the
@@ -396,8 +485,19 @@ internal final class Binding {
     private func report(
         _ event: CmcdEvent, _ state: PlayerState?, _ keys: StatusKeys?, at: Int64
     ) {
-        let build = lensEvent(event, state, keys, at: at)
+        var timestamp = at
+        if event == .playStateChange, state == .fatal {
+            // A source that fails before play still opens a reporting session.
+            let ending = current ?? (waiting != nil ? open() : nil)
+            if let ending {
+                notifySessionWillEnd(ending)
+                timestamp = max(at, Lens.now())
+            }
+        }
+        let build = lensEvent(event, state, keys, at: timestamp)
+        let background = event == .backgroundChange ? hidden() == true : nil
         let route: (SessionState) -> Void = { [unowned self] current in
+            if let background { current.backgrounded = background }
             // Every matching destination: only the liveness report (e=t) follows the heartbeat setting.
             handles.first { $0.hasConsent() }?.deliver(build(current), heartbeat: false)
         }
@@ -406,13 +506,6 @@ internal final class Binding {
             return
         }
         guard waiting != nil else { return }
-        // A source that fails before it is played is still reported (data spec §5):
-        // the fatal error starts the session, what was held goes first, and the
-        // session ends at once — no heartbeat ever runs on it.
-        if state == .fatal {
-            route(open())
-            return
-        }
         if event != .playStateChange || state == .preloading {
             // Held for the binding, not a handle: whichever handle consents when
             // the session starts sends it, so one leaving does not take it along.
@@ -420,6 +513,7 @@ internal final class Binding {
             return
         }
         route(open())
+        reportHiddenStart()
         for handle in handles { handle.sessionStarted() }
     }
 
@@ -446,6 +540,8 @@ internal final class Binding {
                 streamType: current.streamType,
                 hostname: player != nil || event == .hostnameChange ? current.hostname : nil,
                 playbackState: moment.playbackState,
+                playerName: player?.playerName,
+                playerVersion: player?.playerVersion,
                 status: status
             )
         }
@@ -456,11 +552,15 @@ internal final class Binding {
         player != nil ? current.hostname : nil
     }
 
-    /// What the player says at `at`, Lens's reports and the integrators' alike: the state and its keys.
+    /// What the player says at `at`, Lens's reports and the integrators' alike:
+    /// the state and its keys. Without a watched player, `bg` is the app's.
     func moment(_ state: PlayerState?, at: Int64) -> PlayerMoment {
-        PlayerMoment(
-            playbackState: state?.rawValue,
-            status: player?.playback.status(state, at: Double(at)))
+        var status = player?.playback.status(state, at: Double(at))
+        if player == nil, Binding.appHidden == true {
+            status = StatusKeys()
+            status?[.backgrounded] = .flag(true)
+        }
+        return PlayerMoment(playbackState: state?.rawValue, status: status)
     }
 
     /// The quit report — one `e=ps` with `sta=q` per session. Best effort by
@@ -469,6 +569,7 @@ internal final class Binding {
     /// "before completion", so none follows `e` or `f`. It never waits for a
     /// read of the player: it carries the last snapshot.
     private func quit(_ ending: SessionState) {
+        notifySessionWillEnd(ending)
         if ending.quitSent { return }
         ending.quitSent = true
         let state = state()
@@ -496,6 +597,29 @@ internal final class Binding {
     private nonisolated(unsafe) static var players: [ObjectIdentifier: Binding] = [:]
     /// Bindings with a live session — what the termination edge must quit.
     private nonisolated(unsafe) static var live: [ObjectIdentifier: Binding] = [:]
+    private nonisolated(unsafe) static var hiddenApp: Bool?
+
+    /// Whether the app is in the background, as UIKit last said; nil before
+    /// it said anything. A binding reads it under its own lock, which is
+    /// taken before the registry's, never after.
+    static var appHidden: Bool? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return hiddenApp
+    }
+
+    /// The app went to the background or came back — the iOS/tvOS counterpart
+    /// of a web page's visibility: every player binding hears it, and every
+    /// session. Called by the transport's UIKit lifecycle observers, before
+    /// the background flush, and by tests.
+    static func appVisibilityChanged(hidden: Bool) {
+        registryLock.lock()
+        hiddenApp = hidden
+        var all = players
+        all.merge(live) { binding, _ in binding }
+        registryLock.unlock()
+        for binding in all.values { binding.appChanged(hidden: hidden) }
+    }
 
     /// The binding for `adapter`, locked; a fresh one without. A binding
     /// released meanwhile is gone from the registry, so the next try gets a
@@ -520,12 +644,6 @@ internal final class Binding {
         return binding
     }
 
-    static var attachedPlayers: [Binding] {
-        registryLock.lock()
-        defer { registryLock.unlock() }
-        return Array(players.values)
-    }
-
     private static func markLive(_ binding: Binding, _ isLive: Bool) {
         registryLock.lock()
         defer { registryLock.unlock() }
@@ -536,14 +654,14 @@ internal final class Binding {
     // the willTerminate observer the transport installs. Backgrounding is a
     // flush only — never a session end — and, for players, a visibility change.
     static let lifecycleHooks: Void = {
-        TransportRuntime.visibilityNotifier = { PlayerObserver.appVisibilityChanged(hidden: $0) }
+        TransportRuntime.visibilityNotifier = { Binding.appVisibilityChanged(hidden: $0) }
         TransportRuntime.terminationNotifier = {
             registryLock.lock()
             let ending = Array(live.values)
             registryLock.unlock()
             for binding in ending {
                 binding.lock.lock()
-                binding.end()
+                binding.teardownInTurn { binding.end() }
                 binding.lock.unlock()
             }
         }
@@ -559,6 +677,7 @@ internal final class Binding {
         let bindings = Array(players.values) + Array(live.values)
         players.removeAll()
         live.removeAll()
+        hiddenApp = nil
         registryLock.unlock()
         for binding in bindings {
             binding.lock.lock()

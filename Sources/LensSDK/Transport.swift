@@ -197,7 +197,7 @@ internal enum TransportRuntime {
 
     /// Whether the app is in the background; nil without a UIKit application.
     /// Main queue only, as UIKit requires.
-    static var applicationInBackground: Bool? {
+    @MainActor static var applicationInBackground: Bool? {
         #if canImport(UIKit)
             return sharedApplication.map { $0.applicationState == .background }
         #else
@@ -344,6 +344,12 @@ internal enum TransportRuntime {
             if keep { lifecycleTokens = tokens }
             liveLock.unlock()
             if !keep { for token in tokens { center.removeObserver(token) } }
+            // UIKit posts nothing for what happened while nobody listened (a
+            // launch into the background, a return after the last handle left
+            // there), so the state is read as it is now.
+            if keep {
+                Lens.onMain { if let hidden = Lens.appHidden() { visibilityNotifier?(hidden) } }
+            }
         }
     #endif
 
@@ -368,7 +374,7 @@ internal enum TransportRuntime {
             }
         }
 
-        private final class BackgroundAssertion {
+        private final class BackgroundAssertion: @unchecked Sendable {
             private let lock = NSLock()
             private var taskId = UIBackgroundTaskIdentifier.invalid
 

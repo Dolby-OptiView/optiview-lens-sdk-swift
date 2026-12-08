@@ -11,6 +11,25 @@ internal struct PlaybackHandover {
     let source: LensPlayerSource?
 }
 
+/// The adapter's release of Lens's subscription. `subscribe` returns it on the
+/// main queue and Lens calls it there; in between it is only passed along.
+private struct AdapterRelease: @unchecked Sendable {
+    let run: () -> Void
+}
+
+/// The player's name and version, read once when the handle joins: they name
+/// the product, which does not change.
+internal struct PlayerProduct {
+    let name: String?
+    let version: String?
+
+    init(_ adapter: any LensPlayerAdapter) {
+        let name = adapter.playerName
+        self.name = name.isEmpty ? nil : name
+        self.version = adapter.playerVersion.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
 /// The wiring between one player and its binding. It talks to the adapter
 /// (the subscription and snapshot reads, on the main queue only, never while
 /// the binding's lock is held) and to the app's visibility, and it decides
@@ -18,13 +37,15 @@ internal struct PlaybackHandover {
 /// continuation keeps it, no source ends it. What the rest means in CMCD it
 /// leaves to its `Playback`, and hands the reports that returns to the
 /// binding to send.
-internal final class PlayerObserver {
+internal final class PlayerObserver: @unchecked Sendable {
     let playback: Playback
     private weak var binding: Binding?
     let adapter: any LensPlayerAdapter
+    let playerName: String?
+    let playerVersion: String?
 
     // Guarded by the binding's lock.
-    private var unsubscribe: (() -> Void)?
+    private var unsubscribe: AdapterRelease?
     /// Set by the first fact; the contract makes that `initial`, and any later one a repeat.
     private var initialized: Bool
     /// The player's source, kept to restart a session on it after one ended.
@@ -42,9 +63,14 @@ internal final class PlayerObserver {
 
     /// With a `handover`, this observer replaces another on the same player and
     /// continues its playback: the next adapter's first `initial` is a repeat.
-    init(binding: Binding, adapter: any LensPlayerAdapter, handover: PlaybackHandover? = nil) {
+    init(
+        binding: Binding, adapter: any LensPlayerAdapter, product: PlayerProduct,
+        handover: PlaybackHandover? = nil
+    ) {
         self.binding = binding
         self.adapter = adapter
+        self.playerName = product.name
+        self.playerVersion = product.version
         self.playback = handover?.playback ?? Playback(now: { Double(Lens.now()) })
         self.initialized = handover != nil
         self.source = handover?.source
@@ -69,20 +95,22 @@ internal final class PlayerObserver {
                     _ = playback.page(hidden: hidden)
                 }
             }
-            let release = adapter.subscribe { [weak self] fact in self?.receive(fact) }
+            let release = AdapterRelease(
+                run: adapter.subscribe { [weak self] fact in self?.receive(fact) })
             binding.lock.lock()
             let late = binding.released
             if !late { unsubscribe = release }
             binding.lock.unlock()
-            if late { release() }
+            if late { release.run() }
         }
     }
 
     /// On the last handle's dispose, under the lock: facts that still arrive
     /// are ignored. Returns the adapter's release, for the main queue.
-    func detach() -> (() -> Void)? {
+    func detach() -> (@Sendable () -> Void)? {
         defer { unsubscribe = nil }
-        return unsubscribe
+        guard let release = unsubscribe else { return nil }
+        return { release.run() }
     }
 
     /// Runs Lens's work on this player — a report that reads the player —
@@ -90,15 +118,8 @@ internal final class PlayerObserver {
     /// fresh read, under the lock. From another queue the work waits for the
     /// main queue rather than read where the read is not allowed. Callers do
     /// not hold the lock.
-    func inTurn(_ task: @escaping () -> Void) {
+    func inTurn(_ task: @escaping @Sendable () -> Void) {
         Lens.onMain { [self] in turn { afterRead(task) } }
-    }
-
-    /// The app went to the background or came back — the iOS/tvOS counterpart
-    /// of a web page's visibility. Called by the transport's UIKit lifecycle
-    /// observers, before the background flush, and by tests.
-    static func appVisibilityChanged(hidden: Bool) {
-        for binding in Binding.attachedPlayers { binding.player?.appChanged(hidden: hidden) }
     }
 
     // MARK: Turns
@@ -110,16 +131,21 @@ internal final class PlayerObserver {
     /// happened and no report is built across one. Work Lens starts from
     /// inside runs at once. One turn queues at most `maxQueuedFacts`; the rest
     /// are dropped. Main queue only.
-    private func turn(_ work: () -> Void) {
+    private func turn<T>(_ work: () -> T) -> T {
         if running {
-            work()
-            return
+            return work()
         }
         running = true
         queuedThisTurn = 0
-        work()
+        let result = work()
         while !queue.isEmpty { handle(queue.removeFirst()) }
         running = false
+        return result
+    }
+
+    /// Teardown is synchronous and does not need another player snapshot.
+    func teardownInTurn<T>(_ work: () -> T) -> T {
+        Thread.isMainThread ? turn(work) : work()
     }
 
     /// Facts arrive on the main queue. One delivered elsewhere breaks the
@@ -155,7 +181,7 @@ internal final class PlayerObserver {
     /// under it. Nothing runs once the player is released.
     private func afterRead(_ task: () -> Void) {
         guard let binding, attached else { return }
-        let snapshot = adapter.snapshot()
+        let snapshot = MainActor.assumeIsolated { adapter.snapshot() }
         binding.lock.lock()
         defer { binding.lock.unlock() }
         guard !binding.released else { return }
@@ -174,12 +200,14 @@ internal final class PlayerObserver {
         return binding.released ? nil : body(binding)
     }
 
-    private func appChanged(hidden: Bool) {
+    /// The app went to the background or came back, as `Binding.appVisibilityChanged`
+    /// hears it: the reports, and a heartbeat resuming, read the player first.
+    func appChanged(hidden: Bool) {
         Lens.onMain { [self] in
             turn {
-                let reports =
-                    withLock { _ in observesApp ? playback.page(hidden: hidden) : [] } ?? []
-                if !reports.isEmpty { afterRead { binding?.reportAll(reports) } }
+                afterRead {
+                    binding?.appReported(observesApp ? playback.page(hidden: hidden) : [])
+                }
             }
         }
     }

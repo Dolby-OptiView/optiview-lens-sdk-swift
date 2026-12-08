@@ -39,28 +39,30 @@ internal enum Capabilities {
         return LensPlayerCapabilities(dolbyVision: probes.dolbyVision(), dolbyAudioCodecs: codecs)
     }
 
-    private static let platformProbes = Probes(
-        dolbyVision: {
-            #if canImport(VideoToolbox)
-                return VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC)
-            #else
-                return nil
-            #endif
-        },
-        audioDecoder: { codec in
-            #if canImport(AudioToolbox)
-                var format = codec.utf8.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
-                var size: UInt32 = 0
-                let status = AudioFormatGetPropertyInfo(
-                    kAudioFormatProperty_Decoders, UInt32(MemoryLayout<UInt32>.size), &format,
-                    &size)
-                if status == kAudioFormatUnsupportedDataFormatError { return false }
-                return status == noErr ? size > 0 : nil
-            #else
-                return nil
-            #endif
-        }
-    )
+    private static var platformProbes: Probes {
+        Probes(
+            dolbyVision: {
+                #if canImport(VideoToolbox)
+                    return VTIsHardwareDecodeSupported(kCMVideoCodecType_DolbyVisionHEVC)
+                #else
+                    return nil
+                #endif
+            },
+            audioDecoder: { codec in
+                #if canImport(AudioToolbox)
+                    var format = codec.utf8.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+                    var size: UInt32 = 0
+                    let status = AudioFormatGetPropertyInfo(
+                        kAudioFormatProperty_Decoders, UInt32(MemoryLayout<UInt32>.size), &format,
+                        &size)
+                    if status == kAudioFormatUnsupportedDataFormatError { return false }
+                    return status == noErr ? size > 0 : nil
+                #else
+                    return nil
+                #endif
+            }
+        )
+    }
 
     private static let lock = NSLock()
     private nonisolated(unsafe) static var detected: LensPlayerCapabilities?

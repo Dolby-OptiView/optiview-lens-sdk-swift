@@ -13,8 +13,8 @@ internal enum Validation {
         "tpb", "ts", "ttfb", "ttfbb", "ttlb", "url", "v",
     ]
 
-    /// Keys Lens stamps itself — the environment plus the user ID (docs/internals.md).
-    static let lensReserved = Set(EnvironmentRuntime.environmentKeys + ["u"])
+    /// Keys Lens stamps itself: the environment, the player's name and version, the user ID (docs/internals.md).
+    static let lensReserved = Set(EnvironmentRuntime.environmentKeys + ["pn", "pv", "u"])
 
     /// Custom key names: lowercase-letter-first tokens within the wire-key budget
     /// (docs/internals.md).
@@ -53,6 +53,8 @@ internal enum Validation {
 
     /// Below this a heartbeat is a flood, not a liveness signal.
     static let minHeartbeatMs: Int64 = 1_000
+    static let adapterHeartbeatOff =
+        "Lens: heartbeatMs cannot be 0 on a handle that joins with a player adapter"
 
     static func matches(_ value: String, _ pattern: String) -> Bool {
         value.range(of: pattern, options: .regularExpression) != nil
